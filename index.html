@@ -18,6 +18,14 @@ button:disabled{opacity:.42;cursor:not-allowed}
 button:focus-visible{outline:3px solid #87b6fa;outline-offset:2px}
 button svg{width:16px;height:16px;flex:none}
 .timer{font:700 21px Arial,sans-serif;font-variant-numeric:tabular-nums;direction:ltr;min-width:61px;text-align:center}
+.preview-row{display:flex;align-items:center;gap:9px;direction:ltr;min-width:0}
+#play{background:#dfebfa;color:#123b68;min-height:34px;width:34px;height:34px;border-radius:50%;padding:8px;flex:none;font-size:15px}
+.wave{flex:1;display:flex;align-items:center;justify-content:space-between;gap:2px;height:36px;min-width:0}
+.wave span{flex:1;max-width:4px;min-width:1px;height:3px;border-radius:4px;background:#b2c5d8}
+.wave span.active{background:#d43949}
+.wave span.played{background:#216abe}
+#preview-time{min-width:36px;text-align:right;font-size:12px;font-weight:700;font-variant-numeric:tabular-nums;color:#506b83}
+#preview-audio{display:none}
 .status{font-size:13px;font-weight:600;line-height:1.35;text-align:center;color:#506b83}
 .status.recording{color:#c83545}
 #error{font-size:13px;color:#a32f3b;line-height:1.35;text-align:center;overflow-wrap:anywhere}
@@ -31,6 +39,12 @@ button svg{width:16px;height:16px;flex:none}
 <button id="start" disabled><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="currentColor"/></svg><span id="record-label">Record</span></button>
 <div class="timer" id="timer" aria-label="مدة التسجيل">00:00</div>
 <button id="send" disabled><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M14 2 2 7l5 2 2 5zM7 9l7-7"/></svg>إرسال</button>
+</div>
+<div class="preview-row">
+<button id="play" type="button" disabled aria-label="سماع التسجيل" title="سماع التسجيل">▶</button>
+<div class="wave" id="wave" aria-hidden="true"></div>
+<span id="preview-time">00:00</span>
+<audio id="preview-audio" preload="metadata"></audio>
 </div>
 <div id="status" class="status" role="status" aria-live="polite">جاري الاتصال بالشات...</div>
 <div id="error" role="alert"></div>
@@ -46,6 +60,73 @@ try { const u=new URL(parentOrigin); valid=u.protocol==="https:" && u.origin===p
 const maxBytes=650*1024, maxSeconds=120;
 let connected=false, saving=false, readyTicker=null, handshakeTimeout=null, stream=null, recorder=null, started=0, elapsed=0, chunks=[], bytes=0, oversized=false;
 let tick=null, limitTimer=null, generation=0, draft=null, state="idle";
+let audioContext=null, analyser=null, waveTimer=null, sampleBuffer=null;
+let levels=[], previewURL="";
+const barCount=34, bars=Array.from({length:barCount},()=>{
+ const span=document.createElement("span");$("wave").append(span);return span;
+});
+const player=$("preview-audio");
+const fmt=n=>String(Math.floor(n/60)).padStart(2,"0")+":"+String(Math.floor(n%60)).padStart(2,"0");
+function paintWave(values=[],mode="idle",progress=0){
+ bars.forEach((bar,i)=>{
+  bar.style.height=(3+Math.round((values[i]||0)*29))+"px";
+  bar.classList.toggle("active",mode==="recording"&&!!values[i]);
+  bar.classList.toggle("played",mode==="preview"&&i<Math.round(progress*barCount));
+ });
+}
+function recordedWave(){
+ if(!levels.length)return [];
+ return bars.map((_,i)=>{
+  const first=Math.floor(i*levels.length/barCount);
+  const last=Math.max(first+1,Math.ceil((i+1)*levels.length/barCount));
+  return Math.max(0,...levels.slice(first,last));
+ });
+}
+function stopWave(){
+ clearInterval(waveTimer);waveTimer=null;
+ if(audioContext){audioContext.close().catch(()=>{});}
+ audioContext=null;analyser=null;sampleBuffer=null;
+}
+function startWave(s){
+ stopWave();levels=[];
+ try{
+  const Context=window.AudioContext||window.webkitAudioContext;
+  if(!Context)return;
+  audioContext=new Context();
+  analyser=audioContext.createAnalyser();analyser.fftSize=1024;
+  audioContext.createMediaStreamSource(s).connect(analyser);
+  sampleBuffer=new Float32Array(analyser.fftSize);
+  audioContext.resume().catch(()=>{});
+  waveTimer=setInterval(()=>{
+   if(!analyser||state!=="recording")return;
+   analyser.getFloatTimeDomainData(sampleBuffer);
+   let sum=0;for(const x of sampleBuffer)sum+=x*x;
+   levels.push(Math.min(1,Math.sqrt(sum/sampleBuffer.length)*5));
+   const recent=levels.slice(-barCount);
+   paintWave(Array(barCount-recent.length).fill(0).concat(recent),"recording");
+  },80);
+ }catch(_){stopWave();}
+}
+function refreshPlayer(){
+ $("play").textContent=player.paused?"▶":"Ⅱ";
+ $("play").setAttribute("aria-label",player.paused?"سماع التسجيل":"إيقاف مؤقت");
+ $("play").title=player.paused?"سماع التسجيل":"إيقاف مؤقت";
+ const t=Number.isFinite(player.currentTime)?player.currentTime:0;
+ $("preview-time").textContent=fmt(t);
+ if(draft)paintWave(recordedWave(),"preview",Math.min(1,t/(draft.duration||1)));
+}
+function loadPreview(){
+ if(previewURL)URL.revokeObjectURL(previewURL);
+ previewURL=URL.createObjectURL(draft.blob);
+ player.src=previewURL;player.load();refreshPlayer();
+}
+$("play").onclick=async()=>{
+ if(state!=="preview"||!draft)return;
+ if(!player.paused){player.pause();return;}
+ try{if(player.ended)player.currentTime=0;await player.play();}
+ catch(_){error("تعذر سماع التسجيل في المتصفح");}
+};
+["play","pause","timeupdate","ended"].forEach(name=>player.addEventListener(name,refreshPlayer));
 function post(type,extra={}){if(valid && window.opener && !window.opener.closed)window.opener.postMessage(Object.assign({type,nonce},extra),parentOrigin);}
 function status(text,recording=false){$("status").textContent=text;$("status").classList.toggle("recording",recording);}
 function error(text){$("error").textContent=text||"";}
@@ -63,9 +144,14 @@ function controls(mode){
  $("start").disabled=!connected||!["idle","recording","preview"].includes(mode);
  $("start").title=recording?"إيقاف التسجيل":mode==="preview"?"تسجيل جديد بدل الحالي":"بدء التسجيل";
  $("send").disabled=mode!=="preview";
+ $("play").disabled=mode!=="preview";
 }
-function cleanStream(){clearInterval(tick);clearTimeout(limitTimer);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;}
-function clearPreview(){draft=null;}
+function cleanStream(){stopWave();clearInterval(tick);clearTimeout(limitTimer);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;}
+function clearPreview(){
+ draft=null;player.pause();player.removeAttribute("src");player.load();
+ if(previewURL){URL.revokeObjectURL(previewURL);previewURL="";}
+ levels=[];paintWave();refreshPlayer();
+}
 function reset(){generation++;if(recorder&&recorder.state!=="inactive"){try{recorder.stop()}catch(_){}}recorder=null;cleanStream();clearPreview();clock(0);controls("idle");status(connected?"جاهز للتسجيل":"جاري الاتصال بالشات...");error("");}
 function stop(){if(recorder&&recorder.state==="recording"){elapsed=Math.min(maxSeconds,(performance.now()-started)/1000);controls("stopping");status("جاري تجهيز التسجيل...");recorder.stop();cleanStream();}}
 async function start(){
@@ -81,13 +167,13 @@ async function start(){
   const r=new MediaRecorder(s,{mimeType:mime,audioBitsPerSecond:24000});recorder=r;
   r.ondataavailable=e=>{if(g!==generation||!e.data.size)return;bytes+=e.data.size;if(bytes>maxBytes){oversized=true;stop();return;}chunks.push(e.data);};
   r.onerror=()=>{if(g===generation){reset();error("تعذر تسجيل الصوت");}};
-  r.onstop=()=>{if(g!==generation)return;cleanStream();recorder=null;const type=(r.mimeType||mime).split(";")[0].toLowerCase();const blob=new Blob(chunks,{type});if(oversized||blob.size>maxBytes||!blob.size||elapsed<.25){reset();error(oversized?"التسجيل تجاوز الحجم المسموح":"التسجيل قصير جداً");return;}draft={blob,mime:type,duration:Math.min(maxSeconds,Math.max(1,Math.ceil(elapsed)))};clock(draft.duration);controls("preview");status("جاهز للإرسال أو إعادة التسجيل");};
-  started=performance.now();r.start(500);controls("recording");status("● جاري التسجيل",true);tick=setInterval(()=>clock(Math.min(maxSeconds,(performance.now()-started)/1000)),200);limitTimer=setTimeout(stop,maxSeconds*1000);
+  r.onstop=()=>{if(g!==generation)return;cleanStream();recorder=null;const type=(r.mimeType||mime).split(";")[0].toLowerCase();const blob=new Blob(chunks,{type});if(oversized||blob.size>maxBytes||!blob.size||elapsed<.25){reset();error(oversized?"التسجيل تجاوز الحجم المسموح":"التسجيل قصير جداً");return;}draft={blob,mime:type,duration:Math.min(maxSeconds,Math.max(1,Math.ceil(elapsed)))};clock(draft.duration);loadPreview();controls("preview");status("جاهز للإرسال أو إعادة التسجيل");};
+  started=performance.now();r.start(500);controls("recording");startWave(s);status("● جاري التسجيل",true);tick=setInterval(()=>clock(Math.min(maxSeconds,(performance.now()-started)/1000)),200);limitTimer=setTimeout(stop,maxSeconds*1000);
 
  }catch(e){if(g===generation){reset();error("تعذر الوصول للميكروفون. اسمح به من إعدادات المتصفح.");}}
 }
 $("start").onclick=()=>{if(state==="recording")stop();else{if(state==="preview")reset();start();}};
-$("send").onclick=async()=>{if(!draft||!connected||saving||state!=="preview")return;saving=true;controls("sending");status("جاري إرسال الفويس...");error("");try{const base64=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result).split(",")[1]);r.onerror=reject;r.readAsDataURL(draft.blob);});if(!window.opener||window.opener.closed)throw Error("تم إغلاق نافذة الشات");post("mersal-voice-send",{base64,mime:draft.mime,duration:draft.duration});}catch(e){saving=false;controls("preview");status("التسجيل جاهز");error(e.message||"تعذر إرسال التسجيل");}};
+$("send").onclick=async()=>{if(!draft||!connected||saving||state!=="preview")return;saving=true;player.pause();controls("sending");status("جاري إرسال الفويس...");error("");try{const base64=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result).split(",")[1]);r.onerror=reject;r.readAsDataURL(draft.blob);});if(!window.opener||window.opener.closed)throw Error("تم إغلاق نافذة الشات");post("mersal-voice-send",{base64,mime:draft.mime,duration:draft.duration});}catch(e){saving=false;controls("preview");status("التسجيل جاهز");error(e.message||"تعذر إرسال التسجيل");}};
 window.addEventListener("message",event=>{
  const data=event.data;if(!valid||event.source!==window.opener||event.origin!==parentOrigin||!data||data.nonce!==nonce)return;
  if(data.type==="mersal-voice-connected"){connected=true;clearInterval(readyTicker);clearTimeout(handshakeTimeout);if(state==="idle"){status("جاهز للتسجيل");controls("idle");}}
